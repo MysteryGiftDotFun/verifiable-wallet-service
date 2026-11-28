@@ -34,14 +34,8 @@ import {
 } from "@metaplex-foundation/mpl-token-metadata";
 import { DstackClient } from "@phala/dstack-sdk";
 import { ethers, Wallet, Contract } from "ethers";
-import {
-  DAILY_LIMIT_USD,
-  releaseMemory,
-  releaseRedis,
-  tryReserveMemory,
-  tryReserveRedis,
-  type ReserveResult,
-} from "./daily-cap";
+import { DAILY_LIMIT_USD } from "./daily-cap";
+import { completeUsdcOperation, reserveUsdcOperation, type UsdcOperation } from "./usdc-operation";
 import {
   assertNftTransferAmount,
   parseSplTransferAmount,
@@ -349,27 +343,6 @@ function redisReadyForMoney(): boolean {
 
 // In-memory fallback stores (dev/test only when Redis is absent)
 const rateLimitStore = new Map<string, { count: number; resetTime: number }>();
-const dailyMemoryState = { total: 0 };
-let dailyResetTime = Date.now() + 24 * 60 * 60 * 1000;
-
-function resetDailyLimitIfNeeded(): void {
-  const now = Date.now();
-  if (now >= dailyResetTime) {
-    dailyMemoryState.total = 0;
-    dailyResetTime = now + 24 * 60 * 60 * 1000;
-    console.log("[TEE] Daily transfer limit reset (in-memory)");
-  }
-}
-
-/** Returns seconds until midnight UTC */
-function secondsUntilMidnightUtc(): number {
-  const now = new Date();
-  const midnight = new Date(now);
-  midnight.setUTCDate(midnight.getUTCDate() + 1);
-  midnight.setUTCHours(0, 0, 0, 0);
-  return Math.ceil((midnight.getTime() - now.getTime()) / 1000);
-}
-
 async function checkRateLimit(
   ip: string,
 ): Promise<{ allowed: boolean; retryAfter?: number }> {
@@ -410,84 +383,6 @@ async function checkRateLimit(
 
   record.count += 1;
   return { allowed: true };
-}
-
-/**
- * Atomically reserve `amountUsd` against the daily USDC cap BEFORE send.
- * On success the reservation is kept (do not add again after transfer).
- * On send/setup failure call releaseDailyUsd.
- * NFT transfers must NOT use this counter.
- */
-async function tryReserveDailyUsd(amountUsd: number): Promise<ReserveResult> {
-  if (redisAvailable && redis) {
-    try {
-      const result = await tryReserveRedis(
-        redis,
-        amountUsd,
-        secondsUntilMidnightUtc(),
-      );
-      if (result.ok) {
-        console.log(
-          `[TEE] Daily USDC reserved (Redis): $${result.used.toFixed(2)} / $${DAILY_LIMIT_USD}`,
-        );
-      } else {
-        console.warn(
-          `[TEE] Daily USDC reserve rejected (Redis): used=$${result.used.toFixed(2)}, requested=$${amountUsd}, limit=$${DAILY_LIMIT_USD}`,
-        );
-      }
-      return result;
-    } catch (err) {
-      console.error(
-        "[TEE] Redis daily reserve failed:",
-        err instanceof Error ? err.message : String(err),
-      );
-      if (moneyRoutesRequireRedis()) {
-        return { ok: false, used: 0, reason: "backend" };
-      }
-      // Dev: fall through to in-memory
-    }
-  } else if (moneyRoutesRequireRedis()) {
-    return { ok: false, used: 0, reason: "backend" };
-  }
-
-  resetDailyLimitIfNeeded();
-  const result = tryReserveMemory(dailyMemoryState, amountUsd);
-  if (result.ok) {
-    console.log(
-      `[TEE] Daily USDC reserved (in-memory): $${result.used.toFixed(2)} / $${DAILY_LIMIT_USD}`,
-    );
-  } else {
-    console.warn(
-      `[TEE] Daily USDC reserve rejected (in-memory): used=$${result.used.toFixed(2)}, requested=$${amountUsd}, limit=$${DAILY_LIMIT_USD}`,
-    );
-  }
-  return result;
-}
-
-/** Release a prior USDC daily reservation when the transfer did not complete. */
-async function releaseDailyUsd(amountUsd: number): Promise<void> {
-  if (redisAvailable && redis) {
-    try {
-      const newVal = await releaseRedis(redis, amountUsd);
-      console.log(
-        `[TEE] Daily USDC reservation released (Redis): now $${newVal.toFixed(2)} / $${DAILY_LIMIT_USD}`,
-      );
-      return;
-    } catch (err) {
-      console.error(
-        "[TEE] Redis daily release failed:",
-        err instanceof Error ? err.message : String(err),
-      );
-      if (moneyRoutesRequireRedis()) {
-        return;
-      }
-    }
-  }
-  resetDailyLimitIfNeeded();
-  releaseMemory(dailyMemoryState, amountUsd);
-  console.log(
-    `[TEE] Daily USDC reservation released (in-memory): now $${dailyMemoryState.total.toFixed(2)} / $${DAILY_LIMIT_USD}`,
-  );
 }
 
 /**
@@ -1346,17 +1241,13 @@ app.post("/transfer-nft", authMiddleware, async (req, res) => {
  * Transfer USDC from vault to a recipient.
  * Used for automated buyback payouts.
  *
- * Body: { recipient: string; amountUsd: number; memo?: string }
+ * Body: { recipient: string; amountUsd: number; operationId: string; memo?: string }
  */
 app.post("/transfer-usdc", authMiddleware, async (req, res) => {
-  // Tracks reservation so setup/send failures release the daily cap slot.
-  // Cleared on success so we keep the reservation (no second add).
-  let reservedAmount: number | null = null;
   try {
-    if (moneyRoutesRequireRedis() && !redisReadyForMoney()) {
-      return res
-        .status(503)
-        .json({ error: "rate_limit_backend_unavailable" });
+    const operationStore = redisAvailable ? redis : null;
+    if (!operationStore) {
+      return res.status(503).json({ error: "payout_operation_store_unavailable" });
     }
 
     // Rate limiting check
@@ -1370,69 +1261,91 @@ app.post("/transfer-usdc", authMiddleware, async (req, res) => {
       });
     }
 
-    const { recipient, amountUsd, memo } = req.body as {
-      recipient?: string;
-      amountUsd?: number;
-      memo?: string;
+    const { recipient, amountUsd, operationId, memo } = req.body;
+    if (typeof operationId !== "string" || !/^[a-zA-Z0-9:_-]{1,120}$/.test(operationId)) {
+      return res.status(400).json({ error: "valid operationId required" });
+    }
+    if (typeof recipient !== "string" || typeof amountUsd !== "number" || !Number.isFinite(amountUsd)) {
+      return res.status(400).json({ error: "valid recipient and amountUsd required" });
+    }
+    if (memo != null && (typeof memo !== "string" || memo.length > 256)) {
+      return res.status(400).json({ error: "memo must be at most 256 characters" });
+    }
+    const scaled = amountUsd * 1_000_000;
+    const micros = Math.round(scaled);
+    if (micros <= 0 || micros > 10_000_000_000 || Math.abs(scaled - micros) > 0.00001) {
+      return res.status(400).json({ error: "amountUsd must be between 0.000001 and 10000 with at most six decimals" });
+    }
+
+    const rpcUrl = getRpcUrl();
+    const configuredNetwork = process.env.SOLANA_NETWORK;
+    let network: "mainnet" | "devnet";
+    if (configuredNetwork) {
+      if (configuredNetwork !== "mainnet-beta" && configuredNetwork !== "devnet")
+        return res.status(503).json({ error: "invalid_solana_network_configuration" });
+      network = configuredNetwork === "mainnet-beta" ? "mainnet" : "devnet";
+    } else {
+      const hasMainnet = rpcUrl.includes("mainnet");
+      const hasDevnet = rpcUrl.includes("devnet");
+      if (hasMainnet === hasDevnet)
+        return res.status(503).json({ error: "explicit_solana_network_required" });
+      network = hasMainnet ? "mainnet" : "devnet";
+    }
+    const isMainnet = network === "mainnet";
+    const connection = new Connection(rpcUrl, "confirmed");
+    const usdcMint = new PublicKey(isMainnet ? USDC_MAINNET_MINT : USDC_DEVNET_MINT);
+    const operationKey = `usdc:operation:${network}:${operationId}`;
+    const fingerprint = crypto.createHash("sha256").update(JSON.stringify([recipient, micros, memo ?? null])).digest("hex");
+
+    const respond = (operation: UsdcOperation) => {
+      const receipt = { operationId, signature: operation.signature };
+      if (operation.state === "confirmed") {
+        return res.json({ ...receipt, success: true, amount: amountUsd, recipient, memo: memo ?? null });
+      }
+      if (operation.state === "failed") {
+        return res.status(409).json({ ...receipt, success: false, error: "transfer_failed_on_chain" });
+      }
+      return res.status(202).json({ ...receipt, success: false, status: "pending_transfer" });
     };
 
-    if (!recipient) {
-      return res.status(400).json({ error: "recipient is required" });
-    }
-
-    if (!amountUsd || amountUsd <= 0) {
-      return res
-        .status(400)
-        .json({ error: "amountUsd must be a positive number" });
-    }
-
-    // Safety limit: max $10,000 per transfer to prevent catastrophic errors
-    const MAX_TRANSFER_USD = 10000;
-    if (amountUsd > MAX_TRANSFER_USD) {
-      return res.status(400).json({
-        error: `Amount exceeds maximum single transfer limit of $${MAX_TRANSFER_USD}`,
-      });
-    }
-
-    // Reserve daily aggregate BEFORE send (atomic; concurrent requests cannot race).
-    const reserve = await tryReserveDailyUsd(amountUsd);
-    if (!reserve.ok) {
-      if (reserve.reason === "backend") {
-        return res
-          .status(503)
-          .json({ error: "rate_limit_backend_unavailable" });
+    const inspect = async (operation: UsdcOperation) => {
+      if (operation.fingerprint !== fingerprint) {
+        return res.status(409).json({ error: "operation_payload_mismatch" });
       }
-      return res.status(400).json({
-        error: `Daily transfer limit would be exceeded. Limit: $${DAILY_LIMIT_USD}, Used: $${reserve.used.toFixed(2)}, Requested: $${amountUsd}`,
-        dailyUsed: reserve.used,
-        dailyLimit: DAILY_LIMIT_USD,
-      });
-    }
-    reservedAmount = amountUsd;
+      if (operation.state !== "pending") return respond(operation);
+      try {
+        const result = await connection.getSignatureStatuses([operation.signature], { searchTransactionHistory: true });
+        const status = result.value[0];
+        if (status?.confirmationStatus === "finalized") {
+          operation = JSON.parse(await operationStore.eval(
+            completeUsdcOperation, 2, operationKey, operation.dayKey, status.err ? "failed" : "confirmed",
+          ));
+        } else if (
+          operation.signedTransaction &&
+          operation.lastValidBlockHeight !== undefined &&
+          await connection.getBlockHeight("finalized") <= operation.lastValidBlockHeight
+        ) {
+          // Reuse the journaled bytes, including the original blockhash and
+          // signature, so a crash or lost response cannot create a second spend.
+          await connection.sendRawTransaction(Buffer.from(operation.signedTransaction, "base64"));
+        }
+      } catch {
+        // The journal remains the authority when RPC or the finalization write is unavailable.
+      }
+      return respond(operation);
+    };
 
-    const connection = new Connection(getRpcUrl(), "confirmed");
+    const existing = await operationStore.get(operationKey);
+    if (existing) return await inspect(JSON.parse(existing));
+
+    let recipientKey: PublicKey;
+    try {
+      recipientKey = new PublicKey(recipient);
+    } catch {
+      return res.status(400).json({ error: "invalid recipient" });
+    }
     const vaultKeypair = await getVaultKey("vault");
-
-    // Determine USDC mint based on network
-    const rpcUrl = getRpcUrl();
-    const isMainnet = rpcUrl.includes("mainnet");
-    const usdcMint = new PublicKey(
-      isMainnet ? USDC_MAINNET_MINT : USDC_DEVNET_MINT,
-    );
-
-    const recipientKey = new PublicKey(recipient);
-
-    // Convert USD to USDC amount (6 decimals)
-    const amountRaw = BigInt(
-      Math.floor(amountUsd * Math.pow(10, USDC_DECIMALS)),
-    );
-
-    console.log(
-      `[TEE] Initiating USDC transfer: $${amountUsd} to ${recipient}`,
-    );
-    if (memo) {
-      console.log(`[TEE] Memo: ${memo}`);
-    }
+    const amountRaw = BigInt(micros);
 
     // Get source ATA (vault's USDC account)
     const sourceAta = await getAssociatedTokenAddress(
@@ -1470,51 +1383,58 @@ app.post("/transfer-usdc", authMiddleware, async (req, res) => {
       "get destination USDC ATA",
     );
 
-    // Build and send transfer transaction
-    const sig = await withRetry(
-      () =>
-        sendAndConfirmTransaction(
-          connection,
-          new Transaction().add(
-            createTransferInstruction(
-              sourceAta,
-              destAta.address,
-              vaultKeypair.publicKey,
-              amountRaw,
-            ),
-          ),
-          [vaultKeypair],
-          { commitment: "confirmed" },
-        ),
-      "transfer USDC",
+    const blockhash = await connection.getLatestBlockhash("confirmed");
+    const transaction = new Transaction({
+      feePayer: vaultKeypair.publicKey,
+      blockhash: blockhash.blockhash,
+      lastValidBlockHeight: blockhash.lastValidBlockHeight,
+    }).add(
+      createTransferInstruction(sourceAta, destAta.address, vaultKeypair.publicKey, amountRaw),
+      new TransactionInstruction({
+        programId: MEMO_PROGRAM_ID,
+        keys: [],
+        data: Buffer.from(crypto.createHash("sha256").update(operationKey).digest("hex")),
+      }),
     );
+    transaction.sign(vaultKeypair);
+    const signature = ethers.encodeBase58(transaction.signature!);
+    const bytes = transaction.serialize();
 
-    console.log(`[TEE] USDC transfer completed: ${sig}`);
+    const now = new Date();
+    const date = now.toISOString().slice(0, 10);
+    const expires = Math.floor(Date.parse(`${date}T00:00:00Z`) / 1000) + 2 * 86400;
+    const dayKey = `usdc:spent:${network}:${date}`;
+    const operation: UsdcOperation = {
+      fingerprint,
+      signature,
+      signedTransaction: bytes.toString("base64"),
+      blockhash: blockhash.blockhash,
+      lastValidBlockHeight: blockhash.lastValidBlockHeight,
+      dayKey,
+      micros,
+      state: "pending",
+    };
+    const [outcome, stored] = await operationStore.eval(
+      reserveUsdcOperation, 2, operationKey, dayKey, micros, DAILY_LIMIT_USD * 1_000_000,
+      expires, JSON.stringify(operation),
+    );
+    if (outcome === "limit") return res.status(400).json({ error: "daily_transfer_limit" });
+    if (outcome !== "created") return await inspect(JSON.parse(stored));
 
-    // Keep reservation — do not add again (already reserved before send).
-    reservedAmount = null;
-
-    res.json({
-      success: true,
-      signature: sig,
-      amount: amountUsd,
-      recipient,
-      memo: memo || null,
-    });
+    try {
+      await connection.sendRawTransaction(bytes);
+      const confirmation = await connection.confirmTransaction({ signature, ...blockhash }, "finalized");
+      const result = JSON.parse(await operationStore.eval(
+        completeUsdcOperation, 2, operationKey, dayKey, confirmation.value.err ? "failed" : "confirmed",
+      ));
+      return respond(result);
+    } catch {
+      // Submission might have landed. Preserve the identity and reservation for lookup.
+      return respond(operation);
+    }
   } catch (error: any) {
     console.error("[TEE] USDC transfer failed:", error);
-    res.status(500).json({ error: sanitizeError(error) });
-  } finally {
-    if (reservedAmount != null) {
-      try {
-        await releaseDailyUsd(reservedAmount);
-      } catch (releaseErr) {
-        console.error(
-          "[TEE] Failed to release daily USDC reservation after transfer failure:",
-          releaseErr instanceof Error ? releaseErr.message : String(releaseErr),
-        );
-      }
-    }
+    return res.status(500).json({ error: sanitizeError(error) });
   }
 });
 

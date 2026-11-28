@@ -27,7 +27,7 @@ build_image:
 
 deploy_phala:
   stage: deploy
-  image: node:20
+  image: node:24
   script:
     - npm install -g @phala/cli
     - cd worker
